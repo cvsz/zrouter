@@ -37,7 +37,7 @@ jobs:
           pyinstaller --noconfirm --clean --onefile --icon nvidia.ico --name nvidia-router zrouter.py
 
       - name: Upload Windows executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nvidia-router-windows-exe
           path: dist/nvidia-router.exe
@@ -68,7 +68,7 @@ jobs:
           pyinstaller --noconfirm --clean --onefile --windowed --icon nvidia.ico --name zrouter-gui zrouter-gui.py
 
       - name: Upload Windows GUI executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zrouter-gui-windows-exe
           path: dist/zrouter-gui.exe
