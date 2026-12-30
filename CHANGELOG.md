@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Validate provider base URLs and reject non-loopback plaintext HTTP, embedded credentials, query strings, and fragments.
 - Replace plaintext bot-vault persistence with native OS credential-store integration; reject unsupported/insecure backends and disable plaintext fallback.
 - Detect legacy plaintext vault files and require explicit migration; keep credential values out of the on-disk JSON index.
+- Add Dependabot configuration for weekly dependency vulnerability scanning (GitHub Actions + pip).
+- Remove default `ROUTER_TOKEN=changeme` from `Dockerfile`, `Dockerfile.web`, and `.env.web` — no default credentials; token must be set at runtime.
+- Change default gunicorn bind from `0.0.0.0` to `127.0.0.1` — prevents unauthenticated public exposure when run via `gunicorn -c gunicorn.conf.py web_app:app`.
+- Add module-level `ROUTER_TOKEN` fail-closed check in `web_app.py` for gunicorn deployment (bypasses `main()`).
+- Require a configured token for Gunicorn non-loopback effective binds, including CLI overrides; retain loopback-only host port mapping for Compose.
+- Reject malformed/non-object JSON and oversized Flask request bodies before invoking the router; return 400 or 413 respectively.
 
 ### Changed
 - Extract the HTTP adapter into `zrouter_http.py` and shared error/request-size contracts into `zrouter_contracts.py`; retain the public `zrouter.py` compatibility wrappers.
@@ -51,6 +57,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add CodeQL analysis for Python and GitHub Actions on main-branch pushes and pull requests.
 - Restrict POSIX vault-index directory/file permissions to 0700/0600 and use atomic replacement; encryption/key management is delegated to the OS credential store.
 - Remove private `provider.json` from release artifact copy steps; runtime credentials/config remain external.
+- Retain `zcloud` as a compatibility alias for the `zrouter` CLI.
+- Add `pytest-cov` to dev dependencies to enable coverage measurement.
+
+### Fixed
+- `make lint` fails: 3 unused exception variables (F841) — `zrouter.py`, `web_app.py`
+- `make format --check` fails: 4 files unformatted — `web_app.py`, `gunicorn.conf.py`, `make_icon.py`
+- CI `ci-cd.yml` uses `.venv/bin/make` but `make` is not in `.venv/bin/`
+- Windows build `build-windows.yml` references nonexistent `zcloud-gui.py`
+- `Dockerfile.web` healthcheck uses `${ROUTER_TOKEN}` not set as ENV → always 401
+- `Dockerfile` healthcheck uses `${ROUTER_TOKEN}` not set as ENV → always 401
+- `CHANGELOG.md` references `zcloud-gui.py`/`zcloud-tui.py`/`zcloud` (actual: `zrouter-gui.py`/`zrouter-tui.py`/`zrouter`)
+- README badges reference non-existent workflows and unverified "100% coverage"
+- Fix `chat_stream()` `UnboundLocalError` when `open_chat_stream()` raises `RouterError` — error now propagates instead of being masked — `zrouter_application.py`
+- Fix same `UnboundLocalError` pattern in `web_app.py` streaming handler — `web_app.py`
+- Fix HTTP response resource leaks in `probe()` and `available_ids()` — responses now closed on all code paths — `zrouter_application.py`
+- Replace real API keys in `.env` and `.env.web` with placeholders — no credentials on disk
 
 ## [1.0.0] - 2026-11-15
 
@@ -66,11 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Persistent Stats**: Per model / per key counters (ok, fail, 429, latency)
 - **OpenAI-Compatible Proxy**: Full /v1/chat/completions, /v1/embeddings endpoints
 - **CLI**: `chat`, `list`, `probe`, `stats`, `keys`, `serve`, `models`, `discover`, `providers`
-- **GUI**: Tkinter-based desktop GUI (`zcloud-gui.py`)
-- **TUI**: Textual-based terminal UI (`zcloud-tui.py`)
+- **GUI**: Tkinter-based desktop GUI (`zrouter-gui.py`)
+- **TUI**: Textual-based terminal UI (`zrouter-tui.py`)
 - **Models Catalog**: 40 models across 14 providers with free/paid metadata
 - **Provider Configuration**: provider.json for multi-provider API key management
-- **CLI Executable**: `zcloud` shell script entry point
+- **CLI Executable**: `zrouter` shell script entry point
 
 ### Features Implemented
 

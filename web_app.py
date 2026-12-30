@@ -33,6 +33,7 @@ from flask import (
     send_from_directory,
     stream_with_context,
 )
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 # --------------------------------------------------------------------------- #
 # Add package root to path so we can import zrouter.py
@@ -85,6 +86,19 @@ _token: str | None = os.environ.get("ROUTER_TOKEN") or read_secret_file(
     os.environ.get("ROUTER_TOKEN_FILE")
 )
 
+# Fail closed: require ROUTER_TOKEN when bound to a non-loopback interface.
+# This check runs both under `python web_app.py` (via main()) and under gunicorn
+# (at module import time), since gunicorn does not call main().
+_web_host = os.environ.get("WEB_HOST", "0.0.0.0")
+_loopback = {"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"}
+if not _token and _web_host not in _loopback:
+    log.critical(
+        "ROUTER_TOKEN is required when binding to %s; refusing to start an "
+        "unauthenticated web app on a non-loopback interface.",
+        _web_host,
+    )
+    sys.exit(1)
+
 
 def _authed() -> bool:
     """Return True if request carries valid Bearer token (or no token required)."""
@@ -100,6 +114,19 @@ def _require_auth() -> Any:
     if _token and not _authed():
         return jsonify({"error": {"message": "invalid router token", "code": 401}}), 401
     return None
+
+
+def _read_json_object() -> dict[str, Any]:
+    """Reject malformed and oversized input before opening the router."""
+    try:
+        body = request.get_json(force=True, silent=False)
+    except RequestEntityTooLarge as exc:
+        raise RouterError(413, "request body too large") from exc
+    except BadRequest as exc:
+        raise RouterError(400, "invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise RouterError(400, "JSON body must be an object")
+    return body
 
 
 # --------------------------------------------------------------------------- #
@@ -215,11 +242,21 @@ def chat_completions() -> Any:
     if err is not None:
         return err
     try:
+        body = _read_json_object()
         r = _get_router()
-        body = request.get_json(force=True, silent=True) or {}
 
         if body.get("stream"):
-            resp, model, _key = r.open_chat_stream(body)
+            resp = None
+            model = None
+            try:
+                resp, model, _key = r.open_chat_stream(body)
+            except RouterError:
+                raise
+            except Exception:
+                log.exception("unhandled error opening chat stream")
+                return jsonify(
+                    {"error": {"message": "internal server error", "code": 500}}
+                ), 500
 
             def gen():
                 try:
@@ -227,7 +264,8 @@ def chat_completions() -> Any:
                         if line:
                             yield line + b"\n\n"
                 finally:
-                    resp.close()
+                    if resp is not None:
+                        resp.close()
 
             return Response(
                 stream_with_context(gen()),
@@ -251,9 +289,11 @@ def chat_completions() -> Any:
 
     except RouterError as e:
         return jsonify({"error": {"message": e.message, "code": e.status}}), e.status
-    except Exception as exc:  # pragma: no cover – safety net
+    except Exception:  # pragma: no cover – safety net
         log.exception("unhandled error in /v1/chat/completions")
-        return jsonify({"error": {"message": "internal server error", "code": 500}}), 500
+        return jsonify(
+            {"error": {"message": "internal server error", "code": 500}}
+        ), 500
 
 
 @app.post("/v1/embeddings")
@@ -263,14 +303,16 @@ def embeddings() -> Any:
     if err is not None:
         return err
     try:
+        body = _read_json_object()
         r = _get_router()
-        body = request.get_json(force=True, silent=True) or {}
         return jsonify(r.embeddings(body)), 200
     except RouterError as e:
         return jsonify({"error": {"message": e.message, "code": e.status}}), e.status
-    except Exception as exc:  # pragma: no cover
+    except Exception:  # pragma: no cover
         log.exception("unhandled error in /v1/embeddings")
-        return jsonify({"error": {"message": "internal server error", "code": 500}}), 500
+        return jsonify(
+            {"error": {"message": "internal server error", "code": 500}}
+        ), 500
 
 
 # --------------------------------------------------------------------------- #

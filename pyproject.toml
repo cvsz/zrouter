@@ -36,6 +36,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0",
+    "pytest-cov>=6.0",
     "ruff>=0.17.0",
     "pyinstaller>=6.0",
     "textual>=0.79.0",
@@ -52,6 +53,3 @@ zcloud = "zrouter:main"
 
 [tool.setuptools]
 py-modules = ["zrouter", "zrouter_config", "zrouter_catalog", "zrouter_application", "zrouter_cli", "zrouter_contracts", "zrouter_http", "zrouter_core", "zrouter_bot", "zrouter_bot_models", "zrouter_bot_storage", "zrouter_runtime"]
-
-[tool.setuptools.package-data]
-zrouter = ["*.json", "*.ico", "*.png"]

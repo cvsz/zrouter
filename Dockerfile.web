@@ -31,6 +31,7 @@ USER appuser
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV WEB_HOST=0.0.0.0
+ENV WEB_BIND=0.0.0.0:8000
 ENV WEB_PORT=8000
 ENV NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 ENV NVIDIA_RPM=35
@@ -38,6 +39,9 @@ ENV NVIDIA_CACHE_TTL=3600
 ENV NVIDIA_TIMEOUT=90
 ENV NVIDIA_MAX_WAIT=60
 ENV NVIDIA_ROUTER_HOME=/home/appuser/.nvidia_free_router
+# ROUTER_TOKEN must be set at runtime (docker run -e ROUTER_TOKEN=...).
+# Binding to 0.0.0.0 without a token causes the app to fail closed.
+ENV ROUTER_TOKEN=""
 
 EXPOSE 8000
 

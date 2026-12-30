@@ -58,6 +58,9 @@ ENV NVIDIA_CACHE_TTL=3600
 ENV NVIDIA_TIMEOUT=90
 ENV NVIDIA_MAX_WAIT=60
 ENV NVIDIA_ROUTER_HOME=/home/appuser/.nvidia_free_router
+# ROUTER_TOKEN must be set at runtime (docker run -e ROUTER_TOKEN=...).
+# Binding to 0.0.0.0 without a token causes serve() to fail closed.
+ENV ROUTER_TOKEN=""
 
 # Expose port for the OpenAI-compatible proxy
 EXPOSE 8000
