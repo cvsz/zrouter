@@ -28,6 +28,11 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
+dependencies = [
+    "requests>=2.31",
+    "keyring>=25.6",
+]
+
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0",
@@ -44,9 +49,7 @@ web = [
 
 [project.scripts]
 zrouter = "zrouter:main"
+zcloud = "zrouter:main"
 
 [tool.setuptools]
-py-modules = ["zrouter", "zrouter_core", "zrouter_bot", "zrouter_bot_models", "zrouter_bot_storage", "zrouter_runtime"]
-
-[tool.setuptools.package-data]
-zrouter = ["*.json", "*.ico", "*.png"]
+py-modules = ["zrouter", "zrouter_config", "zrouter_catalog", "zrouter_application", "zrouter_cli", "zrouter_contracts", "zrouter_http", "zrouter_core", "zrouter_bot", "zrouter_bot_models", "zrouter_bot_storage", "zrouter_runtime"]
