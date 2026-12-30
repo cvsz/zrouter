@@ -33,6 +33,7 @@ from flask import (
     send_from_directory,
     stream_with_context,
 )
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 # --------------------------------------------------------------------------- #
 # Add package root to path so we can import zrouter.py
@@ -43,6 +44,7 @@ if _HERE not in sys.path:
 
 # Import the core router (functions/classes defined in zrouter.py)
 from zrouter import CFG, FreeRouter, RouterError
+from zrouter_config import read_secret_file
 
 logging.basicConfig(
     level=logging.INFO,
@@ -80,7 +82,9 @@ def _get_router() -> FreeRouter:
 # --------------------------------------------------------------------------- #
 # Auth
 # --------------------------------------------------------------------------- #
-_token: str | None = os.environ.get("ROUTER_TOKEN")
+_token: str | None = os.environ.get("ROUTER_TOKEN") or read_secret_file(
+    os.environ.get("ROUTER_TOKEN_FILE")
+)
 
 # Fail closed: require ROUTER_TOKEN when bound to a non-loopback interface.
 # This check runs both under `python web_app.py` (via main()) and under gunicorn
@@ -112,6 +116,19 @@ def _require_auth() -> Any:
     return None
 
 
+def _read_json_object() -> dict[str, Any]:
+    """Reject malformed and oversized input before opening the router."""
+    try:
+        body = request.get_json(force=True, silent=False)
+    except RequestEntityTooLarge as exc:
+        raise RouterError(413, "request body too large") from exc
+    except BadRequest as exc:
+        raise RouterError(400, "invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise RouterError(400, "JSON body must be an object")
+    return body
+
+
 # --------------------------------------------------------------------------- #
 # Routes – web UI
 # --------------------------------------------------------------------------- #
@@ -119,6 +136,12 @@ def _require_auth() -> Any:
 def index() -> str:
     """Browser chat UI."""
     return render_template("index.html")
+
+
+@app.get("/livez")
+def livez() -> Any:
+    """Unauthenticated liveness probe; returns no operational or secret metadata."""
+    return jsonify({"ok": True})
 
 
 @app.get("/health")
@@ -219,8 +242,8 @@ def chat_completions() -> Any:
     if err is not None:
         return err
     try:
+        body = _read_json_object()
         r = _get_router()
-        body = request.get_json(force=True, silent=True) or {}
 
         if body.get("stream"):
             resp = None
@@ -280,8 +303,8 @@ def embeddings() -> Any:
     if err is not None:
         return err
     try:
+        body = _read_json_object()
         r = _get_router()
-        body = request.get_json(force=True, silent=True) or {}
         return jsonify(r.embeddings(body)), 200
     except RouterError as e:
         return jsonify({"error": {"message": e.message, "code": e.status}}), e.status
