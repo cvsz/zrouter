@@ -73,10 +73,14 @@ class KeyringVaultBackend:
         self._keyring.set_password(KEYRING_SERVICE, entry_id, value)
 
     def delete(self, entry_id: str) -> None:
+        if self.get(entry_id) is None:
+            return
         try:
             self._keyring.delete_password(KEYRING_SERVICE, entry_id)
         except self._keyring.errors.PasswordDeleteError:
-            return
+            raise RuntimeError("native keyring deletion failed") from None
+        if self.get(entry_id) is not None:
+            raise RuntimeError("native keyring deletion could not be verified")
 
 
 def _validate_entry_id(entry_id: str) -> str:
@@ -307,7 +311,16 @@ class Vault:
             previous = backend.get(entry_id)
             if previous is None:
                 raise RuntimeError(f"vault secret is missing for entry {entry_id!r}")
-            backend.delete(entry_id)
+            try:
+                backend.delete(entry_id)
+                if backend.get(entry_id) is not None:
+                    raise RuntimeError("vault secret deletion could not be verified")
+            except Exception:
+                # If a backend deleted the value and then failed, preserve the index
+                # by restoring the previous value; an unchanged value needs no write.
+                if backend.get(entry_id) is None:
+                    backend.set(entry_id, previous)
+                raise
             del self._entries[entry_id]
             try:
                 self._save_index()
@@ -340,20 +353,50 @@ class Vault:
                 raw_entries = json.load(stream)
             if not isinstance(raw_entries, list):
                 raise TypeError("legacy vault root must be a JSON array")
+            if not all(isinstance(item, dict) for item in raw_entries):
+                raise TypeError("legacy vault entries must be objects")
             entries = [VaultEntry.from_dict(item) for item in raw_entries]
+            seen: set[str] = set()
             for entry in entries:
                 _validate_entry_id(entry.id)
+                if entry.id in seen:
+                    raise ValueError("duplicate vault entry id")
+                seen.add(entry.id)
+                _encode_secret(entry.value)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise RuntimeError("legacy vault is unreadable or invalid") from exc
+        if not entries:
+            return 0
         store = backend or KeyringVaultBackend()
-        written: list[str] = []
+        if not any(entry.value for entry in entries):
+            # Metadata-only indexes are already migrated only when all secrets
+            # exist and decode correctly. Do not rewrite addressable credentials.
+            for entry in entries:
+                existing = store.get(entry.id)
+                if existing is None:
+                    raise RuntimeError("ambiguous metadata-only vault entry")
+                _decode_secret(existing)
+            return 0
+        if any(not entry.value for entry in entries):
+            raise RuntimeError("ambiguous mixed plaintext and metadata vault")
+        if any(store.get(entry.id) is not None for entry in entries):
+            raise RuntimeError(
+                "vault migration would overwrite an existing keyring entry"
+            )
+        written: dict[str, str] = {}
         try:
             for entry in entries:
-                store.set(
-                    entry.id,
-                    _encode_secret(entry.value),
-                )
-                written.append(entry.id)
+                if store.get(entry.id) is not None:
+                    raise RuntimeError(
+                        "vault migration encountered an existing keyring entry"
+                    )
+                encoded = _encode_secret(entry.value)
+                # Record the attempted write before calling a backend that could
+                # write successfully and then raise. Never delete unrelated values.
+                written[entry.id] = encoded
+                store.set(entry.id, encoded)
+                if store.get(entry.id) != encoded:
+                    raise RuntimeError("vault migration write could not be verified")
             metadata = object.__new__(cls)
             metadata.path = path
             metadata._backend = store
@@ -364,13 +407,19 @@ class Vault:
             metadata._lock = threading.RLock()
             metadata._save_index()
         except Exception:
-            for entry_id in written:
+            rollback_failed = False
+            for entry_id, encoded in reversed(written.items()):
                 try:
-                    store.delete(entry_id)
-                except Exception:
-                    log.exception(
-                        "failed to roll back keyring migration entry %s", entry_id
-                    )
+                    if store.get(entry_id) == encoded:
+                        store.delete(entry_id)
+                        if store.get(entry_id) is not None:
+                            raise RuntimeError("keyring rollback deletion not verified")
+                except Exception:  # noqa: BLE001 - try all rollback entries
+                    # Backend exception messages or IDs may include sensitive data.
+                    rollback_failed = True
+                    log.error("failed to roll back a keyring migration entry")
+            if rollback_failed:
+                raise RuntimeError("vault migration rollback incomplete") from None
             raise
         return len(entries)
 

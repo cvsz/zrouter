@@ -81,6 +81,97 @@ class TestVaultStorage(unittest.TestCase):
             self.assertEqual(restored.get("legacy-2").value, {"password": "old-secret"})
             self.assertNotIn("old-secret", path.read_text(encoding="utf-8"))
 
+    def test_migration_rerun_does_not_overwrite_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            entry = VaultEntry("id", "synthetic", "login", {"password": "fixture"})
+            path.write_text(json.dumps([entry.to_dict()]))
+            store = InMemoryKeyring()
+            self.assertEqual(Vault.migrate_legacy(path, store, confirm=True), 1)
+            metadata = path.read_bytes()
+            self.assertEqual(Vault.migrate_legacy(path, store, confirm=True), 0)
+            self.assertEqual(path.read_bytes(), metadata)
+            self.assertEqual(Vault(path, store).get("id").value, entry.value)
+
+    def test_migration_rejects_duplicates_mixed_and_collision_without_changes(self):
+        first = VaultEntry("id", "synthetic", "login", {"password": "fixture"})
+        empty = VaultEntry("other", "metadata", "login", {})
+        for entries, existing in (
+            ([first, first], {}),
+            ([first, empty], {}),
+            ([first], {"id": '{"password":"existing"}'}),
+            ([empty], {}),
+        ):
+            with (
+                self.subTest(entries=len(entries), existing=bool(existing)),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory) / "vault.json"
+                path.write_text(json.dumps([e.to_dict() for e in entries]))
+                original = path.read_bytes()
+                store = InMemoryKeyring()
+                store.values.update(existing)
+                with self.assertRaises(RuntimeError):
+                    Vault.migrate_legacy(path, store, confirm=True)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(store.values, existing)
+
+    def test_migration_rollback_includes_partial_failed_write(self):
+        class FailingStore(InMemoryKeyring):
+            def set(self, entry_id, value):
+                super().set(entry_id, value)
+                if entry_id == "second":
+                    raise RuntimeError("synthetic write failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            entries = [
+                VaultEntry(i, i, "secret", {"secret": i}) for i in ("first", "second")
+            ]
+            path.write_text(json.dumps([entry.to_dict() for entry in entries]))
+            original = path.read_bytes()
+            store = FailingStore()
+            with self.assertRaises(RuntimeError):
+                Vault.migrate_legacy(path, store, confirm=True)
+            self.assertEqual(store.values, {})
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_delete_failure_keeps_metadata_and_secret(self):
+        class StuckStore(InMemoryKeyring):
+            def delete(self, entry_id):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = StuckStore()
+            vault = Vault(path, store)
+            vault.add(VaultEntry("id", "synthetic", "secret", {"secret": "fixture"}))
+            original = path.read_bytes()
+            with self.assertRaises(RuntimeError):
+                vault.delete("id")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(vault.get("id").value, {"secret": "fixture"})
+
+    def test_native_delete_error_is_not_silent_for_existing_value(self):
+        class DeleteError(Exception):
+            pass
+
+        class SupportedBackend:
+            __module__ = "keyring.backends.SecretService"
+            priority = 1
+
+        fake_keyring = SimpleNamespace(
+            get_keyring=lambda: SupportedBackend(),
+            get_password=mock.Mock(return_value="synthetic-payload"),
+            delete_password=mock.Mock(side_effect=DeleteError("synthetic failure")),
+            errors=SimpleNamespace(PasswordDeleteError=DeleteError),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"keyring": fake_keyring}),
+            self.assertRaises(RuntimeError),
+        ):
+            KeyringVaultBackend().delete("id")
+
     def test_insecure_keyring_backend_is_rejected(self):
         class InsecureBackend:
             __module__ = "keyrings.alt.file"
