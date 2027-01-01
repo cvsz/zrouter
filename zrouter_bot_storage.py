@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -24,6 +27,61 @@ if os.name == "posix":
 VAULT_FILE = BOT_HOME / "vault.json"
 MEMORY_FILE = BOT_HOME / "memory.json"
 KEYRING_SERVICE = "zrouter.bot.vault.v1"
+
+
+# All Vault instances sharing this account's native keyring service must use
+# this same persistent lock; a per-index lock would not prevent collisions
+# between different vault indexes. Do not unlink the lock file.
+_VAULT_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _vault_service_lock() -> Iterator[None]:
+    """Serialize cooperative local callers with the same private BOT_HOME."""
+    with _VAULT_THREAD_LOCK:
+        lock_path = BOT_HOME / ".vault-keyring.lock"
+        if lock_path.is_symlink():
+            raise RuntimeError("refusing symlinked vault lock")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        locked = False
+        try:
+            opened = os.fstat(fd)
+            actual = lock_path.lstat()
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or not stat.S_ISREG(actual.st_mode)
+                or not os.path.samestat(opened, actual)
+                or getattr(actual, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ):
+                raise RuntimeError("refusing unsafe vault lock")
+            if os.name == "posix":
+                if opened.st_uid != os.getuid() or opened.st_nlink != 1:
+                    raise RuntimeError("refusing shared or unowned vault lock")
+                os.fchmod(fd, 0o600)
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                # Windows byte-range locks may extend beyond EOF.
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                raise RuntimeError("unsupported OS for secure vault locking")
+            locked = True
+            yield
+        finally:
+            try:
+                if locked and os.name == "posix":
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif locked and os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)
 
 
 class VaultBackend(Protocol):
@@ -113,6 +171,28 @@ def _encode_secret(value: dict[str, Any]) -> str:
         raise ValueError("vault secret value must be JSON-serializable") from exc
 
 
+def _rollback_attempted_write(
+    backend: VaultBackend, entry_id: str, previous: str | None, attempted: str | None
+) -> None:
+    """Compensate a cooperative writer failure without clobbering unknown data."""
+    try:
+        current = backend.get(entry_id)
+        if current == previous:
+            return
+        if current != attempted:
+            raise RuntimeError("vault secret changed unexpectedly")
+        if previous is None:
+            backend.delete(entry_id)
+        else:
+            backend.set(entry_id, previous)
+        if backend.get(entry_id) != previous:
+            raise RuntimeError("vault secret rollback could not be verified")
+    except Exception:  # noqa: BLE001 - avoid exposing backend diagnostics
+        raise RuntimeError(
+            "vault secret rollback incomplete; recovery required"
+        ) from None
+
+
 class Vault:
     """Credential metadata on disk; values live only in the native OS keyring."""
 
@@ -123,8 +203,8 @@ class Vault:
         self._backend = backend
         self._entries: dict[str, VaultEntry] = {}
         self._legacy_detected = False
-        self._lock = threading.RLock()
-        self._load()
+        with _vault_service_lock():
+            self._load()
 
     def _get_backend(self) -> VaultBackend:
         if self._backend is None:
@@ -136,6 +216,7 @@ class Vault:
             raise RuntimeError("refusing to read a symlinked vault index")
         if not self.path.exists():
             self._entries = {}
+            self._legacy_detected = False
             return
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -165,8 +246,11 @@ class Vault:
                 metadata = {**raw, "value": {}}
                 entry = VaultEntry.from_dict(metadata)
                 _validate_entry_id(entry.id)
+                if entry.id in entries:
+                    raise ValueError("duplicate vault entry id")
                 entries[entry.id] = entry
             self._entries = entries
+            self._legacy_detected = False
         except RuntimeError:
             raise
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -217,8 +301,9 @@ class Vault:
             )
 
     def list(self) -> list[VaultEntry]:
-        self._ensure_not_legacy()
-        with self._lock:
+        with _vault_service_lock():
+            self._load()
+            self._ensure_not_legacy()
             backend = self._get_backend() if self._entries else self._backend
             result: list[VaultEntry] = []
             for entry in self._entries.values():
@@ -235,9 +320,10 @@ class Vault:
             return result
 
     def get(self, entry_id: str) -> VaultEntry | None:
-        self._ensure_not_legacy()
         entry_id = _validate_entry_id(entry_id)
-        with self._lock:
+        with _vault_service_lock():
+            self._load()
+            self._ensure_not_legacy()
             entry = self._entries.get(entry_id)
             if entry is None:
                 return None
@@ -249,34 +335,38 @@ class Vault:
             )
 
     def add(self, entry: VaultEntry) -> VaultEntry:
-        self._ensure_not_legacy()
         _validate_entry_id(entry.id)
         encoded = _encode_secret(entry.value)
-        with self._lock:
+        with _vault_service_lock():
+            self._load()
+            self._ensure_not_legacy()
             backend = self._get_backend()
             previous = backend.get(entry.id)
             old_entry = self._entries.get(entry.id)
-            backend.set(entry.id, encoded)
-            self._entries[entry.id] = VaultEntry.from_dict(
-                {**entry.to_dict(), "value": {}}
-            )
+            if old_entry is None and previous is not None:
+                raise RuntimeError("vault entry id already exists in shared keyring")
+            if old_entry is not None and previous is None:
+                raise RuntimeError("vault secret is missing for existing entry")
+            metadata = VaultEntry.from_dict({**entry.to_dict(), "value": {}})
             try:
+                backend.set(entry.id, encoded)
+                if backend.get(entry.id) != encoded:
+                    raise RuntimeError("vault secret write could not be verified")
+                self._entries[entry.id] = metadata
                 self._save_index()
             except Exception:
                 self._entries.pop(entry.id, None)
                 if old_entry is not None:
                     self._entries[entry.id] = old_entry
-                if previous is None:
-                    backend.delete(entry.id)
-                else:
-                    backend.set(entry.id, previous)
+                _rollback_attempted_write(backend, entry.id, previous, encoded)
                 raise
             return entry
 
     def update(self, entry_id: str, value: dict[str, Any]) -> VaultEntry | None:
-        self._ensure_not_legacy()
         entry_id = _validate_entry_id(entry_id)
-        with self._lock:
+        with _vault_service_lock():
+            self._load()
+            self._ensure_not_legacy()
             entry = self._entries.get(entry_id)
             if entry is None:
                 return None
@@ -284,26 +374,27 @@ class Vault:
             previous = backend.get(entry_id)
             if previous is None:
                 raise RuntimeError(f"vault secret is missing for entry {entry_id!r}")
-            backend.set(
-                entry_id,
-                _encode_secret(value),
-            )
+            encoded = _encode_secret(value)
             updated = VaultEntry.from_dict(
                 {**entry.to_dict(), "value": {}, "updated_at": time.time()}
             )
-            self._entries[entry_id] = updated
             try:
+                backend.set(entry_id, encoded)
+                if backend.get(entry_id) != encoded:
+                    raise RuntimeError("vault secret write could not be verified")
+                self._entries[entry_id] = updated
                 self._save_index()
             except Exception:
                 self._entries[entry_id] = entry
-                backend.set(entry_id, previous)
+                _rollback_attempted_write(backend, entry_id, previous, encoded)
                 raise
             return VaultEntry.from_dict({**updated.to_dict(), "value": value})
 
     def delete(self, entry_id: str) -> bool:
-        self._ensure_not_legacy()
         entry_id = _validate_entry_id(entry_id)
-        with self._lock:
+        with _vault_service_lock():
+            self._load()
+            self._ensure_not_legacy()
             entry = self._entries.get(entry_id)
             if entry is None:
                 return False
@@ -316,17 +407,14 @@ class Vault:
                 if backend.get(entry_id) is not None:
                     raise RuntimeError("vault secret deletion could not be verified")
             except Exception:
-                # If a backend deleted the value and then failed, preserve the index
-                # by restoring the previous value; an unchanged value needs no write.
-                if backend.get(entry_id) is None:
-                    backend.set(entry_id, previous)
+                _rollback_attempted_write(backend, entry_id, previous, None)
                 raise
             del self._entries[entry_id]
             try:
                 self._save_index()
             except Exception:
                 self._entries[entry_id] = entry
-                backend.set(entry_id, previous)
+                _rollback_attempted_write(backend, entry_id, previous, None)
                 raise
             return True
 
@@ -341,7 +429,11 @@ class Vault:
         """Move a legacy plaintext JSON vault into the OS keyring after explicit confirmation."""
         if not confirm:
             raise PermissionError("legacy vault migration requires confirm=True")
-        path = Path(path)
+        with _vault_service_lock():
+            return cls._migrate_legacy_locked(Path(path), backend)
+
+    @classmethod
+    def _migrate_legacy_locked(cls, path: Path, backend: VaultBackend | None) -> int:
         if path.is_symlink():
             raise RuntimeError("refusing to migrate a symlinked legacy vault")
         try:
@@ -404,7 +496,6 @@ class Vault:
                 entry.id: VaultEntry.from_dict({**entry.to_dict(), "value": {}})
                 for entry in entries
             }
-            metadata._lock = threading.RLock()
             metadata._save_index()
         except Exception:
             rollback_failed = False

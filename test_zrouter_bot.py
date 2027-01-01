@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import stat
 import sys
@@ -26,6 +27,49 @@ class InMemoryKeyring:
 
     def delete(self, entry_id):
         self.values.pop(entry_id, None)
+
+
+class FileFixtureKeyring:
+    """Synthetic shared backend: never accesses the native keyring."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def get(self, entry_id):
+        item = self.path / entry_id
+        return item.read_text() if item.exists() else None
+
+    def set(self, entry_id, value):
+        (self.path / entry_id).write_text(value)
+
+    def delete(self, entry_id):
+        (self.path / entry_id).unlink(missing_ok=True)
+
+
+def _vault_process_add(path, store_path, entry_id, ready, start):
+    vault = Vault(Path(path), FileFixtureKeyring(store_path))
+    ready.put(entry_id)
+    if not start.wait(10):
+        raise RuntimeError("test start timeout")
+    vault.add(VaultEntry(entry_id, entry_id, "test", {"value": entry_id}))
+
+
+def _vault_process_migrate(path, store_path, ready, start, results):
+    ready.put("ready")
+    if not start.wait(10):
+        raise RuntimeError("test start timeout")
+    results.put(
+        Vault.migrate_legacy(Path(path), FileFixtureKeyring(store_path), confirm=True)
+    )
+
+
+def _vault_process_crash_migration(path, store_path):
+    class CrashStore(FileFixtureKeyring):
+        def set(self, entry_id, value):
+            super().set(entry_id, value)
+            os._exit(23)
+
+    Vault.migrate_legacy(Path(path), CrashStore(store_path), confirm=True)
 
 
 class TestVaultStorage(unittest.TestCase):
@@ -80,6 +124,232 @@ class TestVaultStorage(unittest.TestCase):
             restored = Vault(path, backend=backend)
             self.assertEqual(restored.get("legacy-2").value, {"password": "old-secret"})
             self.assertNotIn("old-secret", path.read_text(encoding="utf-8"))
+
+    def test_independent_process_writers_preserve_both_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store_path = Path(directory) / "fixture-store"
+            store_path.mkdir()
+            context = multiprocessing.get_context("spawn")
+            ready = context.Queue()
+            start = context.Event()
+            workers = [
+                context.Process(
+                    target=_vault_process_add,
+                    args=(path, store_path, entry_id, ready, start),
+                )
+                for entry_id in ("one", "two")
+            ]
+            try:
+                for worker in workers:
+                    worker.start()
+                self.assertEqual(
+                    {ready.get(timeout=10), ready.get(timeout=10)}, {"one", "two"}
+                )
+                start.set()
+                for worker in workers:
+                    worker.join(15)
+                    self.assertEqual(worker.exitcode, 0)
+                vault = Vault(path, FileFixtureKeyring(store_path))
+                self.assertEqual({e.id for e in vault.list()}, {"one", "two"})
+            finally:
+                start.set()
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                    worker.join(5)
+                ready.close()
+
+    def test_concurrent_migration_is_sequential_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store_path = Path(directory) / "fixture-store"
+            store_path.mkdir()
+            entry = VaultEntry("one", "one", "test", {"value": "synthetic"})
+            path.write_text(json.dumps([entry.to_dict()]))
+            context = multiprocessing.get_context("spawn")
+            ready = context.Queue()
+            results = context.Queue()
+            start = context.Event()
+            workers = [
+                context.Process(
+                    target=_vault_process_migrate,
+                    args=(path, store_path, ready, start, results),
+                )
+                for _ in range(2)
+            ]
+            try:
+                for worker in workers:
+                    worker.start()
+                for _ in workers:
+                    self.assertEqual(ready.get(timeout=10), "ready")
+                start.set()
+                for worker in workers:
+                    worker.join(15)
+                    self.assertEqual(worker.exitcode, 0)
+                self.assertEqual(
+                    sorted(results.get(timeout=5) for _ in workers), [0, 1]
+                )
+                self.assertEqual(
+                    Vault(path, FileFixtureKeyring(store_path)).get("one").value,
+                    entry.value,
+                )
+            finally:
+                start.set()
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                    worker.join(5)
+                ready.close()
+                results.close()
+
+    def test_crashed_migration_releases_lock_and_preserves_legacy_for_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store_path = Path(directory) / "fixture-store"
+            store_path.mkdir()
+            entry = VaultEntry("one", "one", "test", {"value": "synthetic"})
+            path.write_text(json.dumps([entry.to_dict()]))
+            original = path.read_bytes()
+            worker = multiprocessing.get_context("spawn").Process(
+                target=_vault_process_crash_migration,
+                args=(path, store_path),
+            )
+            worker.start()
+            try:
+                worker.join(15)
+                self.assertEqual(worker.exitcode, 23)
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                worker.join(5)
+            store = FileFixtureKeyring(store_path)
+            saved = store.get("one")
+            self.assertIsNotNone(saved)
+            with self.assertRaisesRegex(RuntimeError, "would overwrite"):
+                Vault.migrate_legacy(path, store, confirm=True)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(store.get("one"), saved)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink and mode test")
+    def test_lock_refuses_symlink_and_uses_private_mode(self):
+        import zrouter_bot_storage
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / ".vault-keyring.lock"
+            target = root / "unrelated"
+            target.write_text("unchanged")
+            lock.symlink_to(target)
+            with mock.patch.object(zrouter_bot_storage, "BOT_HOME", root):
+                with self.assertRaisesRegex(RuntimeError, "symlinked vault lock"):
+                    Vault(root / "vault.json", InMemoryKeyring())
+                self.assertEqual(target.read_text(), "unchanged")
+                lock.unlink()
+                Vault(root / "vault.json", InMemoryKeyring())
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_instances_reload_latest_index_before_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = InMemoryKeyring()
+            first = Vault(path, store)
+            second = Vault(path, store)
+            first.add(VaultEntry("one", "one", "test", {"value": "a"}))
+            second.add(VaultEntry("two", "two", "test", {"value": "b"}))
+            self.assertEqual({e.id for e in first.list()}, {"one", "two"})
+            self.assertEqual({e.id for e in Vault(path, store).list()}, {"one", "two"})
+            second.delete("one")
+            self.assertIsNone(first.get("one"))
+            self.assertEqual(first.get("two").value, {"value": "b"})
+
+    def test_instances_recheck_legacy_before_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = InMemoryKeyring()
+            vault = Vault(path, store)
+            entry = VaultEntry("legacy", "legacy", "test", {"value": "synthetic"})
+            path.write_text(json.dumps([entry.to_dict()]))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "legacy plaintext vault"):
+                vault.add(VaultEntry("other", "other", "test", {"value": "x"}))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(store.values, {})
+            self.assertEqual(Vault.migrate_legacy(path, store, confirm=True), 1)
+            self.assertEqual(vault.get("legacy").value, entry.value)
+
+    def test_shared_backend_rejects_id_owned_by_another_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = InMemoryKeyring()
+            first = Vault(Path(directory) / "a.json", store)
+            second = Vault(Path(directory) / "b.json", store)
+            first.add(VaultEntry("same", "one", "test", {"value": "a"}))
+            before = dict(store.values)
+            with self.assertRaises(RuntimeError):
+                second.add(VaultEntry("same", "two", "test", {"value": "b"}))
+            self.assertEqual(store.values, before)
+            self.assertIsNone(second.get("same"))
+
+    def test_backend_partial_write_failure_preserves_existing_value(self):
+        class PartialWriteStore(InMemoryKeyring):
+            fail_next = False
+
+            def set(self, entry_id, value):
+                super().set(entry_id, value)
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("fixture partial write")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = PartialWriteStore()
+            vault = Vault(path, store)
+            entry = VaultEntry("one", "first", "test", {"value": "a"})
+            vault.add(entry)
+            before = path.read_bytes()
+            store.fail_next = True
+            with self.assertRaisesRegex(RuntimeError, "fixture partial write"):
+                vault.add(VaultEntry("two", "second", "test", {"value": "b"}))
+            self.assertIsNone(store.get("two"))
+            self.assertEqual(path.read_bytes(), before)
+            store.fail_next = True
+            with self.assertRaisesRegex(RuntimeError, "fixture partial write"):
+                vault.update("one", {"value": "new"})
+            self.assertEqual(vault.get("one").value, entry.value)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_backend_silent_write_failure_does_not_commit_index(self):
+        class SilentStore(InMemoryKeyring):
+            def set(self, entry_id, value):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = SilentStore()
+            vault = Vault(path, store)
+            with self.assertRaisesRegex(RuntimeError, "write could not be verified"):
+                vault.add(VaultEntry("one", "first", "test", {"value": "a"}))
+            self.assertFalse(path.exists())
+            self.assertIsNone(store.get("one"))
+
+    def test_two_instances_preserve_index_after_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = InMemoryKeyring()
+            first = Vault(path, store)
+            second = Vault(path, store)
+            first.add(VaultEntry("one", "first", "test", {"value": "a"}))
+            before = path.read_bytes()
+            with (
+                mock.patch.object(
+                    second, "_save_index", side_effect=OSError("fixture")
+                ),
+                self.assertRaises(OSError),
+            ):
+                second.add(VaultEntry("two", "second", "test", {"value": "b"}))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual({e.id for e in second.list()}, {"one"})
+            self.assertIsNone(store.get("two"))
 
     def test_migration_rerun_does_not_overwrite_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +421,85 @@ class TestVaultStorage(unittest.TestCase):
                 vault.delete("id")
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(vault.get("id").value, {"secret": "fixture"})
+
+    def test_delete_index_failure_preserves_unfamiliar_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = InMemoryKeyring()
+            vault = Vault(path, store)
+            vault.add(VaultEntry("one", "first", "test", {"value": "original"}))
+            before = path.read_bytes()
+            external = json.dumps({"value": "synthetic-external"})
+
+            def fail_index():
+                store.set("one", external)
+                raise OSError("fixture index failure")
+
+            with (
+                mock.patch.object(vault, "_save_index", side_effect=fail_index),
+                self.assertRaisesRegex(RuntimeError, "rollback incomplete"),
+            ):
+                vault.delete("one")
+            self.assertEqual(store.get("one"), external)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_delete_backend_failure_preserves_unfamiliar_value(self):
+        external = json.dumps({"value": "synthetic-external"})
+
+        class ExternalWriteStore(InMemoryKeyring):
+            def delete(self, entry_id):
+                super().delete(entry_id)
+                self.set(entry_id, external)
+                raise RuntimeError("fixture delete failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vault.json"
+            store = ExternalWriteStore()
+            vault = Vault(path, store)
+            vault.add(VaultEntry("one", "first", "test", {"value": "original"}))
+            before = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete"):
+                vault.delete("one")
+            self.assertEqual(store.get("one"), external)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_delete_restoration_must_be_verified(self):
+        class RestoreFailureStore(InMemoryKeyring):
+            refuse_restore = False
+            delete_error = False
+
+            def set(self, entry_id, value):
+                if not self.refuse_restore:
+                    super().set(entry_id, value)
+
+            def delete(self, entry_id):
+                super().delete(entry_id)
+                self.refuse_restore = True
+                if self.delete_error:
+                    raise RuntimeError("fixture delete failure")
+
+        for delete_error in (True, False):
+            with (
+                self.subTest(delete_error=delete_error),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory) / "vault.json"
+                store = RestoreFailureStore()
+                store.delete_error = delete_error
+                vault = Vault(path, store)
+                vault.add(VaultEntry("one", "first", "test", {"value": "original"}))
+                before = path.read_bytes()
+                with (
+                    mock.patch.object(
+                        vault,
+                        "_save_index",
+                        side_effect=OSError("fixture index failure"),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "rollback incomplete"),
+                ):
+                    vault.delete("one")
+                self.assertIsNone(store.get("one"))
+                self.assertEqual(path.read_bytes(), before)
 
     def test_native_delete_error_is_not_silent_for_existing_value(self):
         class DeleteError(Exception):
