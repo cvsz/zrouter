@@ -1,10 +1,10 @@
 # Final Report — zrouter Production Readiness Audit
 
-**Repository:** `cvsz/zrouter`  
+**Repository:** `cvsz/zrouter`\
 **Branch:** `main` → `codex/enterprise-production-hardening`
-**Audit Date:** 2026-11-28  
-**Auditor:** Principal Software Engineer (autonomous execution)  
-**Creator account:** `cvsz`  
+**Audit Date:** 2026-11-28\
+**Auditor:** Principal Software Engineer (autonomous execution)\
+**Creator account:** `cvsz`\
 **Reviewer account:** `policedbc` (separate, required for approval)
 
 ---
@@ -325,6 +325,6 @@ All release pipeline steps completed:
 - [x] Merge completed via `gh pr merge --merge --delete-branch`
 - [x] Post-merge verification passes on `main` (lint PASS, 95 tests PASS)
 
-Signed-off: Principal Software Engineer  
-Date: 2026-11-28  
+Signed-off: Principal Software Engineer\
+Date: 2026-11-28\
 Status: RELEASED — PR #18 merged into main
