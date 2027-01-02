@@ -1,5 +1,5 @@
 requests==2.34.2
 pytest==9.2.0
-ruff==0.17.5
+ruff==0.17.8
 pyinstaller==6.22.3
 keyring>=25.6
